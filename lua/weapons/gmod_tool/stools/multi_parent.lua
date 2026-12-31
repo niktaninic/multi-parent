@@ -174,4 +174,358 @@ function TOOL:LeftClick( trace )
 	local ply = self:GetOwner()
 	local inUse = ply:KeyDown( IN_USE )
 
-	if not inUse and ent:IsWorld() then return false
+	if not inUse and ent:IsWorld() then return false end
+	if CLIENT then return true end
+
+	if inUse then -- Area select function
+		local SelectedProps = 0
+		local Radius = math.Clamp( self:GetClientNumber( "radius" ), 64, 1024 )
+
+		for _, v in ipairs( ents.FindInSphere( trace.HitPos, Radius ) ) do
+			if v:IsValid() and not self:IsSelected( v ) and self:IsPropOwner( ply, v ) then
+				self:Select( v )
+				SelectedProps = SelectedProps + 1
+			end
+		end
+
+		sendNotification( SelectedProps, ply )
+	elseif ply:KeyDown( IN_SPEED ) then -- Select all constrained entities
+		local SelectedProps = 0
+
+		for _, v in pairs( constraint.GetAllConstrainedEntities( ent ) ) do
+			self:Select( v )
+			SelectedProps = SelectedProps + 1
+		end
+
+		sendNotification( SelectedProps, ply )
+	elseif self:IsSelected( ent ) then -- Ent is already selected, deselect it
+		self:Deselect( ent )
+	else -- Select single entity
+		self:Select( ent )
+	end
+
+	return true
+end
+
+local function applyUnparentPhysics( prop, phys, wasMoveable )
+	phys:EnableMotion( false )
+	prop:SetParent( nil )
+
+	local targetMoveable = ( wasMoveable == true )
+	phys:EnableMotion( targetMoveable )
+
+	if targetMoveable then
+		phys:Wake()
+	else
+		phys:Sleep()
+	end
+end
+
+local function unparentTargets( entTbl, propMoveState )
+	if CLIENT then return end
+
+	for k, v in pairs( entTbl ) do
+		local prop = Entity( k )
+
+		if IsValid( prop ) then
+			local phys = prop:GetPhysicsObject()
+
+			if IsValid( phys ) then
+				if IsValid( prop:GetParent() ) then -- Don't unparent if ent is not parented
+					local pos = prop:GetPos()
+					local ang = prop:GetAngles()
+					local mat = prop:GetMaterial()
+					local mass = phys:GetMass()
+					local wasMoveable = propMoveState and propMoveState[k]
+
+					applyUnparentPhysics( prop, phys, wasMoveable )
+
+					phys:SetMass( mass )
+					prop:SetMaterial( mat )
+					prop:SetAngles( ang )
+					prop:SetPos( pos )
+				end
+
+				prop:SetColor( v )
+				entTbl[k] = nil
+				if propMoveState then propMoveState[k] = nil end
+			else
+				prop:SetColor( v )
+				entTbl[k] = nil
+				if propMoveState then propMoveState[k] = nil end
+			end
+		else
+			entTbl[k] = nil
+			if propMoveState then propMoveState[k] = nil end
+		end
+	end
+end
+
+function TOOL:RightClick( trace )
+	local entTbl = self.entTbl
+
+	if SERVER and table.Count( entTbl ) < 1 then return false end
+
+	-- Unparenting mode behavior
+	if self:GetStage() == 1 then
+		unparentTargets( entTbl, self.propMoveState )
+		self.entTbl = {}
+
+		return true
+	end
+
+	local ent = trace.Entity
+
+	if ent:IsValid() and ent:IsPlayer() then return false end
+	if SERVER and not util.IsValidPhysicsObject( ent, trace.PhysicsBone ) then return false end
+	if ent:IsWorld() then return false end
+	if CLIENT then return true end
+
+	local _nocollide = tobool( self:GetClientNumber( "nocollide" ) )
+	local _disablecollisions = tobool( self:GetClientNumber( "disablecollisions" ) )
+	local _weld = tobool( self:GetClientNumber( "weld" ) )
+	local _removeconstraints = tobool( self:GetClientNumber( "removeconstraints" ) )
+	local _weight = tobool( self:GetClientNumber( "weight" ) )
+	local _disableshadow = tobool( self:GetClientNumber( "disableshadow" ) )
+
+	local undo_tbl = {}
+
+	undo.Create( "Multi-Parent" )
+
+	for k, v in pairs( entTbl ) do
+		local prop = Entity( k )
+
+		if IsValid( prop ) and self:ParentCheck( prop, ent ) then
+			local phys = prop:GetPhysicsObject()
+
+			if IsValid( phys ) then
+				local data = {}
+				local wasMoveable = phys:IsMoveable()
+				data.Moveable = wasMoveable
+				self.propMoveState[k] = wasMoveable
+
+				if _removeconstraints then
+					constraint.RemoveAll( prop )
+				end
+
+				if _nocollide then
+					undo.AddEntity( constraint.NoCollide( prop, ent, 0, 0 ) )
+				end
+
+				if _disablecollisions then
+					data.ColGroup = prop:GetCollisionGroup()
+					prop:SetCollisionGroup( COLLISION_GROUP_WORLD )
+				end
+
+				if _weld then
+					undo.AddEntity( constraint.Weld( prop, ent, 0, 0 ) )
+				end
+
+				if _weight then
+					data.Mass = phys:GetMass()
+					phys:SetMass( 0.1 )
+					duplicator.StoreEntityModifier( prop, "mass", { Mass = 0.1 } )
+				end
+
+				if _disableshadow then
+					data.DisabledShadow = true
+					prop:DrawShadow( false )
+				end
+
+				-- Unfreeze and sleep the physobj
+				phys:EnableMotion( true )
+				phys:Sleep()
+
+				-- Restore original color and parent
+				prop:SetColor( v )
+				prop:SetParent( ent )
+				entTbl[k] = nil
+
+				-- Undo shit
+				undo_tbl[prop] = data
+			end
+		else
+			-- Not going to parent, just deselect it
+			if IsValid( prop ) then prop:SetColor( v ) end
+
+			entTbl[k] = nil
+			self.propMoveState[k] = nil
+		end
+	end
+
+	-- Unparenting function for undo
+	undo.AddFunction( function()
+		for prop, data in pairs( undo_tbl ) do
+			if IsValid( prop ) then
+				local phys = prop:GetPhysicsObject()
+
+				if IsValid( phys ) then
+					-- Save some stuff because we want ent values not physobj values
+					local pos = prop:GetPos()
+					local ang = prop:GetAngles()
+					local mat = prop:GetMaterial()
+					local col = prop:GetColor()
+
+					applyUnparentPhysics( prop, phys, data.Moveable )
+
+					-- Restore values
+					prop:SetColor( col )
+					prop:SetMaterial( mat )
+					prop:SetAngles( ang )
+					prop:SetPos( pos )
+
+					if data.Mass then
+						phys:SetMass( data.Mass )
+					end
+
+					if data.ColGroup then
+						prop:SetCollisionGroup( data.ColGroup )
+					end
+
+					if data.DisabledShadow then
+						prop:DrawShadow( true )
+					end
+				end
+			end
+		end
+	end, undo_tbl )
+
+	undo.SetPlayer( self:GetOwner() )
+	undo.Finish()
+
+	self.entTbl = {}
+
+	return true
+end
+
+function TOOL:Reload()
+	local curStage = self:GetStage()
+	local entTbl = self.entTbl
+
+	-- Change to the other tool mode
+	if self:GetOwner():KeyDown( IN_SPEED ) then
+		self:SetStage( curStage == 0 and 1 or 0 )
+
+		local newColor = curStage == 0 and unparentColor or parentColor
+
+		-- Update colors of selected targets to match the new tool mode
+		for k in pairs( entTbl ) do
+			local prop = ents.GetByIndex( k )
+
+			if prop:IsValid() then
+				prop:SetColor( newColor )
+			end
+		end
+
+		return false
+	end
+
+	if CLIENT then return true end
+	if table.Count( entTbl ) < 1 then return false end
+
+	for k, v in pairs( entTbl ) do
+		local prop = ents.GetByIndex( k )
+
+		if prop:IsValid() then
+			prop:SetColor( v )
+			entTbl[k] = nil
+		end
+	end
+
+	self.entTbl = {}
+
+	return true
+end
+
+local isSingleplayer = game.SinglePlayer()
+
+if isSingleplayer and SERVER then
+	local function onDestroyTool()
+		net.Start( "MultiParent_CleanupClientVisuals" )
+		net.Broadcast()
+	end
+
+	TOOL.Holster = onDestroyTool
+	TOOL.OnRemove = onDestroyTool
+end
+
+if SERVER then return end
+
+local parentFrameColor = ColorAlpha( parentColor, parentColor.a + 50 )
+local unparentFrameColor = ColorAlpha( unparentColor, unparentColor.a + 50 )
+local parentHaloColor = Color( 250, 118, 255, 255 )
+local childHaloColor = Color( 0, 255, 0, 255 )
+local haloStrength = 4
+local haloPasses = 2
+local shouldRenderAreaSelect = false
+local shouldRenderParentHalos = false
+local curStage = 0
+local curRadius = 64
+
+function TOOL:Think()
+	local ply = self:GetOwner()
+	shouldRenderParentHalos = true
+	shouldRenderAreaSelect = ply:KeyDown( IN_USE )
+	if not shouldRenderAreaSelect then return end
+
+	curStage = self:GetStage()
+	curRadius = math.Clamp( self:GetClientNumber( "radius" ), 64, 1024 )
+end
+
+hook.Add( "PostDrawTranslucentRenderables", "MultiParent_RenderAreaSelect", function( bDrawingDepth, _, isDraw3DSkybox )
+	if not shouldRenderAreaSelect then return end
+	if bDrawingDepth or isDraw3DSkybox then return end
+
+	local pos = LocalPlayer():GetEyeTrace().HitPos
+	local sphereQuality = 20
+	local sphereColor = curStage == 0 and parentColor or unparentColor
+	local frameColor = curStage == 0 and parentFrameColor or unparentFrameColor
+
+	render.SetColorMaterial()
+	render.DrawSphere( pos, curRadius, sphereQuality, sphereQuality, sphereColor )
+	render.DrawWireframeSphere( pos, curRadius, sphereQuality, sphereQuality, frameColor, true )
+end )
+
+hook.Add( "PreDrawHalos", "MultiParent_RenderParents", function()
+	if not shouldRenderParentHalos then return end
+
+	local ent = LocalPlayer():GetEyeTrace().Entity
+	if not IsValid( ent ) then return end
+
+	local parent = ent:GetParent()
+
+	if IsValid( parent ) then
+		halo.Add( { parent }, parentHaloColor, haloStrength, haloStrength, haloPasses, true, true )
+	end
+
+	local childHalos = {}
+
+	for _, child in pairs( ent:GetChildren() ) do
+		if not IsValid( child ) or child:GetClass() == "class CLuaEffect" then continue end
+
+		table.insert( childHalos, child )
+	end
+
+	if #childHalos > 0 then
+		halo.Add( childHalos, childHaloColor, haloStrength, haloStrength, haloPasses, true, true )
+	end
+end )
+
+local function onDestroyTool()
+	shouldRenderAreaSelect = false
+	shouldRenderParentHalos = false
+end
+
+TOOL.Holster = onDestroyTool
+TOOL.OnRemove = onDestroyTool
+
+if isSingleplayer then
+	net.Receive( "MultiParent_CleanupClientVisuals", onDestroyTool )
+end
+
+net.Receive( "MultiParent_SendNotification", function()
+	local selected = net.ReadUInt( MAX_EDICT_BITS )
+	local notifyText = language.GetPhrase( "tool.multi_parent.notify" )
+
+	notification.AddLegacy( notifyText:format( selected ), NOTIFY_GENERIC, 5 )
+end )
